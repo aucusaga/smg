@@ -467,6 +467,15 @@ impl VllmEngineClient {
 crate::impl_rank_load_conversions!(proto, values, active_token_usage);
 
 impl VllmEngineClient {
+    /// Restrict generation on a request's clone. The channel checks after
+    /// any reconnect or wait for stream capacity, just before opening the stream.
+    pub fn guard_generate(
+        &mut self,
+        check: impl Fn() -> Result<(), &'static str> + Send + Sync + 'static,
+    ) {
+        self.channel.add_send_check(check);
+    }
+
     /// `generate` with the request's large inline tensors as body frames of
     /// their own (the crate's private `framed` module): no encode buffer of
     /// the message's size, the same message on the wire. A plain fn like

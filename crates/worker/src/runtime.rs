@@ -266,6 +266,7 @@ impl LoadTimeline {
 #[derive(Debug)]
 pub struct WorkerRuntime {
     status: AtomicU8,
+    retired: AtomicBool,
     cache_trace_epochs_valid: AtomicBool,
     consecutive_failures: AtomicUsize,
     consecutive_successes: AtomicUsize,
@@ -864,6 +865,7 @@ impl WorkerRuntime {
     pub fn new(url: &str, initial_status: WorkerStatus) -> Self {
         Self {
             status: AtomicU8::new(initial_status as u8),
+            retired: AtomicBool::new(false),
             cache_trace_epochs_valid: AtomicBool::new(!matches!(
                 initial_status,
                 WorkerStatus::NotReady | WorkerStatus::Failed
@@ -1252,6 +1254,16 @@ impl WorkerRuntime {
     }
 
     // ── Lifecycle status ────────────────────────────────────────────
+
+    /// Removal ends this registration for every handle that inherited its runtime.
+    /// Draining still allows requests already placed to finish.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
 
     pub fn status(&self) -> WorkerStatus {
         WorkerStatus::from_u8(self.status.load(Ordering::Acquire))

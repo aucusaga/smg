@@ -2524,6 +2524,11 @@ impl<G: Generation> WorkerRegistry<G> {
             .map(|entry| Arc::clone(entry.value()));
         let removed = self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
             if let Some(worker) = &leaving {
+                // A held decode can still send to the URL after it leaves the index.
+                // Retire its runtime before another registration can claim that URL.
+                if let Some(runtime) = worker.runtime_state() {
+                    runtime.retire();
+                }
                 Self::demote_before_removal(worker);
             }
         });

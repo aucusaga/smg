@@ -7,7 +7,19 @@ use std::fmt::Display;
 
 use axum::{http::StatusCode, response::Response};
 
+use super::retry::mark_non_retryable;
 use crate::{observability::metrics::metrics_labels, routers::error};
+
+/// The prefill has completed. Replaying it on a new pair would start a
+/// second transfer for the same request.
+pub(crate) fn retired_decode() -> Response {
+    let mut response = error::service_unavailable(
+        "worker_retired",
+        "The selected decode worker was removed before dispatch",
+    );
+    mark_non_retryable(&mut response);
+    response
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdSide {

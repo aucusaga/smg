@@ -608,6 +608,37 @@ async fn a_request_body_that_fails_ends_the_call_with_its_error() {
 
 // --- reconnect -----------------------------------------------------------
 
+#[tokio::test]
+async fn a_decode_waiting_to_redial_checks_its_registration_before_opening_a_stream() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let client = crate::VllmEngineClient::connect(&peer.url).await.unwrap();
+    let mut decode = client.clone();
+    let retired = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&retired);
+    decode.guard_generate(move || {
+        if flag.load(Ordering::Acquire) {
+            Err("retired")
+        } else {
+            Ok(())
+        }
+    });
+
+    // Force a fresh dial and hold it until the original registration leaves.
+    let shared = &client.channel().shared;
+    let held = shared.dial.lock().await;
+    shared.live.lock().unwrap().take();
+    let send = decode.generate_framed(crate::vllm_proto::GenerateRequest::default());
+    tokio::pin!(send);
+    assert!(futures::poll!(&mut send).is_pending());
+    retired.store(true, Ordering::Release);
+    drop(held);
+    let status = send.await.err().expect("the queued call was refused");
+    assert_eq!(super::policy_refusal(&status), Some("retired"));
+    client.health_check().await.unwrap();
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    peer.stop().await;
+}
+
 /// A connection the peer closed fails the next call with a transport
 /// failure and is re-dialled under the call after that: once, however
 /// many callers find it dead.

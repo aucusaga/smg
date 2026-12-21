@@ -364,6 +364,32 @@ impl Channel {
         }
     }
 
+    /// Add a check to this clone only. Keep the dial's transport policy
+    /// in force even when a caller adds a request-specific condition.
+    pub(crate) fn add_send_check(
+        &mut self,
+        check: impl Fn() -> Result<(), &'static str> + Send + Sync + 'static,
+    ) {
+        struct Checked<F> {
+            prior: Option<Arc<dyn GrpcSendPolicy>>,
+            check: F,
+        }
+
+        impl<F: Fn() -> Result<(), &'static str> + Send + Sync> GrpcSendPolicy for Checked<F> {
+            fn check(&self) -> Result<(), &'static str> {
+                if let Some(prior) = &self.prior {
+                    prior.check()?;
+                }
+                (self.check)()
+            }
+        }
+
+        self.policy = Some(Arc::new(Checked {
+            prior: self.policy.take(),
+            check,
+        }));
+    }
+
     /// The peer as the diagnostics name it: host and port.
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)

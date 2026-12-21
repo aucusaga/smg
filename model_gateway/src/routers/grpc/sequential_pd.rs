@@ -28,7 +28,7 @@ use crate::{
                 connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{retired_decode, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
             prefill_admission::PrefillLoadGuard,
             retry::mark_non_retryable,
@@ -36,6 +36,7 @@ use crate::{
         error,
         grpc::{
             backend_client::BackendClient,
+            client::GrpcClient,
             common::stages::{
                 request_execution::{
                     decode_silence_response, dispatch_prefill_within,
@@ -52,8 +53,8 @@ use crate::{
             },
             multimodal::worker_language_model_only,
             proto_wrapper::{
-                FirstItem, PrefillCachedTokens, PrefillTicket, ProtoGenerateRequest,
-                ProtoInputLogProbs, ProtoResponseVariant, ProtoStream,
+                cleanup_generate_request_shm, FirstItem, PrefillCachedTokens, PrefillTicket,
+                ProtoGenerateRequest, ProtoInputLogProbs, ProtoResponseVariant, ProtoStream,
             },
             utils::{
                 account_pd_side_failure, mark_error_reason,
@@ -63,6 +64,8 @@ use crate::{
         },
     },
 };
+
+const RETIRED_DECODE: &str = "decode registration retired";
 
 /// Prefix of a sequential decode side's silence verdict ([`decode_side_silent`]); it tells the
 /// verdict from an engine's own `DEADLINE_EXCEEDED`.
@@ -327,6 +330,11 @@ fn sequential_decode_failure(
     ledger: &AttemptLedger,
     connection: &'static str,
 ) -> Response {
+    // Only a local send check can supply this source. The engine did not
+    // receive a request, so it earns no breaker sample.
+    if smg_grpc_client::channel::policy_refusal(e) == Some(RETIRED_DECODE) {
+        return retired_decode();
+    }
     if let Some(status) = e.breaker_status() {
         workers.record_outcome_decode(ledger, status);
     }
@@ -930,6 +938,27 @@ pub(crate) async fn execute_sequential_pd(
         kv_params,
         media_identity,
     )?;
+    // Check the final decode placement for both gRPC and direct ZMQ,
+    // including a decode that moved after prefill.
+    if let Some(state) = workers
+        .decode_worker()
+        .and_then(|worker| worker.runtime_state())
+    {
+        if state.is_retired() {
+            cleanup_generate_request_shm(&decode_request);
+            return Err(retired_decode());
+        }
+        // The gRPC channel may have to reconnect before it can send.
+        if let BackendClient::Grpc(GrpcClient::Vllm(client)) = &mut decode_client {
+            client.guard_generate(move || {
+                if state.is_retired() {
+                    Err(RETIRED_DECODE)
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
     // The decode goes out: its send is said on the answer the request goes
     // to, with the guard made ahead of it.
     if let (Some(guards), Some(decode)) = (guards, workers.decode()) {

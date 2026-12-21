@@ -1024,7 +1024,8 @@ fn remove_remote_only_removes_mesh_origin_workers() {
 
     registry.on_remote_worker_state(&remote_state("peer-w1", "http://remote:8080", true, vec![]));
     let mesh_id = registry.get_id_by_url("http://remote:8080").unwrap();
-    assert!(registry.remove_remote(&mesh_id).is_some());
+    let removed = registry.remove_remote(&mesh_id).unwrap();
+    assert!(removed.runtime_state().unwrap().is_retired());
     assert!(registry.get_by_url("http://remote:8080").is_none());
 
     let local: Arc<dyn Worker> = Arc::new(
@@ -1034,6 +1035,12 @@ fn remove_remote_only_removes_mesh_origin_workers() {
     );
     let local_id = registry.register(local).unwrap();
     assert!(registry.remove_remote(&local_id).is_none());
+    assert!(!registry
+        .get(&local_id)
+        .unwrap()
+        .runtime_state()
+        .unwrap()
+        .is_retired());
     assert!(
         registry.get(&local_id).is_some(),
         "a locally-owned worker survives a remote tombstone"
@@ -2462,6 +2469,27 @@ fn replacement_pair() -> (Arc<dyn Worker>, Arc<dyn Worker>) {
             .build(),
     );
     (first, second)
+}
+
+#[test]
+fn removal_retires_every_handle_of_the_registration_but_not_the_next_one() {
+    let registry = WorkerRegistry::new();
+    let (first, replacement) = replacement_pair();
+    let id = registry.register(Arc::clone(&first)).unwrap();
+    let held = first.runtime_state().unwrap();
+    assert!(registry.replace(&id, Arc::clone(&replacement)));
+    assert!(!held.is_retired());
+    assert!(registry.remove_if(&id, |_| false).is_none());
+    assert!(!held.is_retired());
+
+    registry.remove(&id).unwrap();
+    assert!(held.is_retired());
+    assert!(replacement.runtime_state().unwrap().is_retired());
+
+    let (next, _) = replacement_pair();
+    registry.register(Arc::clone(&next)).unwrap();
+    assert!(!next.runtime_state().unwrap().is_retired());
+    assert!(held.is_retired());
 }
 
 #[test]

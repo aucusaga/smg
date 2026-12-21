@@ -80,7 +80,7 @@ use crate::{
             },
             overload,
             pair_index::{PdPairIndex, PdWire},
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{retired_decode, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
                 PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
@@ -105,9 +105,9 @@ use crate::{
             route_to_endpoint,
         },
         http::router::{
-            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, stated_of_body,
-            worker_answered, worker_body_too_large, BodyReadError, BodyTokens, RerankResponseSpec,
-            Router,
+            convert_reqwest_error, read_body_capped, send_with_checked_retry,
+            send_with_stale_conn_retry, stated_of_body, worker_answered, worker_body_too_large,
+            BodyReadError, BodyTokens, RerankResponseSpec, Router,
         },
         inference_pool::{pool_unsupported_mode, scope_of_extensions, scope_of_meta},
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
@@ -178,6 +178,17 @@ struct PdLoadGuards {
 struct DecodeAhead {
     guard: WorkerLoadGuard,
     answer: Placed,
+}
+
+enum DecodeSendError {
+    Retired,
+    Transport(reqwest::Error),
+}
+
+impl From<reqwest::Error> for DecodeSendError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error)
+    }
 }
 
 impl DecodeAhead {
@@ -2626,6 +2637,22 @@ impl PDRouter {
             },
             _ => decode,
         };
+        // A completed prefill belongs to the selected pair. A new registration
+        // at the same URL must never receive its handoff.
+        let registration = decode.worker().runtime_state();
+        let check = || {
+            if registration
+                .as_ref()
+                .is_some_and(|state| state.is_retired())
+            {
+                Err(DecodeSendError::Retired)
+            } else {
+                Ok(())
+            }
+        };
+        if check().is_err() {
+            return retired_decode();
+        }
         // The decode's rank is read here, behind the ask: a decode that
         // moved is sent the rank of the row it moved to.
         let decode_request = self.build_post_with_headers(
@@ -2639,9 +2666,14 @@ impl PDRouter {
         // send is said.
         let (decode, decode_guard) = decode.sent();
         decode_count.count();
-        let decode_response = match send_with_stale_conn_retry(decode_request).await {
+        let decode_response = match send_with_checked_retry(decode_request, check).await {
             Ok(response) => response,
-            Err(e) => {
+            Err(DecodeSendError::Retired) => {
+                let refusal = retired_decode();
+                RequestEnd::of(&decode_guard).report(refusal.status().as_u16(), || false);
+                return refusal;
+            }
+            Err(DecodeSendError::Transport(e)) => {
                 return Self::decode_transport_failed(ledger, decode.as_ref(), &decode_guard, &e);
             }
         };
@@ -12281,6 +12313,102 @@ mod tests {
             }
         };
         (served.await, stepped)
+    }
+
+    #[tokio::test]
+    async fn a_retired_decode_cannot_send_to_a_new_registration_at_its_address() {
+        let router = single_attempt_router();
+        let held = spawn_held_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
+        let (url, seen) =
+            spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+        let [prefill, decode] = sequential_pair(held.url.clone(), url.clone());
+        let registry = &router.worker_registry;
+        registry.register(Arc::clone(&prefill)).unwrap();
+        let id = registry.register(Arc::clone(&decode)).unwrap();
+        let [_, next] = sequential_pair(held.url.clone(), url);
+
+        let replace = async {
+            held.reached.notified().await;
+            assert_eq!(decode.load(), 1);
+            registry.remove(&id).unwrap();
+            registry.register(Arc::clone(&next)).unwrap();
+            held.answers.notify_one();
+        };
+        let (response, ()) = served_beside(chat_through(&router, false), replace).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the replacement received the old handoff"
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "worker_retired"
+        );
+        assert!(!PDRouter::should_retry_pd_response(&response));
+        assert_eq!((prefill.load(), decode.load(), next.load()), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_draining_decode_still_accepts_a_handoff_already_placed() {
+        let router = single_attempt_router();
+        let held = spawn_held_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
+        let (url, seen) =
+            spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+        let [prefill, decode] = sequential_pair(held.url.clone(), url);
+        router.worker_registry.register(prefill).unwrap();
+        router
+            .worker_registry
+            .register(Arc::clone(&decode))
+            .unwrap();
+
+        let drain = async {
+            held.reached.notified().await;
+            decode.set_status(openai_protocol::worker::WorkerStatus::Draining);
+            held.answers.notify_one();
+        };
+        let (response, ()) = served_beside(chat_through(&router, false), drain).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retired_decode_is_not_retried_after_its_connection_closes() {
+        use tokio::io::AsyncReadExt;
+
+        let router = single_attempt_router();
+        let prefill_url = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let [prefill, decode] = sequential_pair(prefill_url, url);
+        let registry = &router.worker_registry;
+        registry.register(prefill).unwrap();
+        let id = registry.register(Arc::clone(&decode)).unwrap();
+
+        let request = chat_through(&router, false);
+        tokio::pin!(request);
+        let close = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Wait for request bytes so the connection fails before a response.
+            socket.read_u8().await.unwrap();
+            registry.remove(&id).unwrap();
+            drop(socket);
+        };
+        tokio::select! {
+            () = close => {}
+            response = &mut request => panic!("answered {} before the decode", response.status()),
+        }
+        let response = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("retried the retired decode"),
+            response = request => response,
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "worker_retired"
+        );
+        assert!(!PDRouter::should_retry_pd_response(&response));
+        assert_eq!(decode.load(), 0);
     }
 
     /// The request moves where the answer names another decode. Here the
